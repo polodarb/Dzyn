@@ -20,6 +20,12 @@ struct HomeView: View {
 }
 
 private struct Facts: View {
+    private static var model: AttributedString {
+        var link = AttributedString("Model")
+        link.link = Credits.engine
+        return link + AttributedString(" en-ru-uk by dkaraush, 36.5 MB.")
+    }
+
     var body: some View {
         Grid(alignment: .topLeading, horizontalSpacing: 28) {
             GridRow {
@@ -28,7 +34,7 @@ private struct Facts: View {
                 Fact(symbol: "chevron.left.forwardslash.chevron.right", title: "Fully open source",
                      detail: Text("GPL-3.0-or-later. Read it, change it, build it."))
                 Fact(symbol: "waveform", title: "tinyasr",
-                     detail: Text("[Model](\(Credits.engine.absoluteString)) en-ru-uk by dkaraush, 36.5 MB."))
+                     detail: Text(Self.model))
             }
         }
     }
