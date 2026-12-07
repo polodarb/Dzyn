@@ -1,5 +1,7 @@
 # Dzyn
 
+![Dzyn writing a dictation under the notch](docs/demo.gif)
+
 Streaming dictation for the Mac that never leaves it. Press the microphone key, talk, and your words appear under the
 notch as you speak; finished sentences are typed into whatever field you are in. English, Ukrainian and Russian.
 
