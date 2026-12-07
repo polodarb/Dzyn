@@ -1,0 +1,162 @@
+diff --git a/src/choice.rs b/src/choice.rs
+new file mode 100644
+index 0000000..0c05c7c
+--- /dev/null
++++ b/src/choice.rs
+@@ -0,0 +1,83 @@
++//! Which of the allowed languages a live session is in. Each re-decode gives every language a score (the mean log
++//! probability of what it wrote; none if it wrote no words). Taking the best of each pass on its own jumps between
++//! close languages every third of a second, so the evidence is kept: a language has to lead by a margin to take over.
++
++use alloc::vec::Vec;
++
++/// How much of the evidence of earlier passes stays at each new one.
++const KEEP: f32 = 0.5;
++/// The lead over the current language that switches.
++const MARGIN: f32 = 1.0;
++/// The most one pass can count against a language; also what writing no words counts when another did.
++const WORST: f32 = -1.5;
++
++#[derive(Default)]
++pub(crate) struct LangChoice {
++    evidence: Vec<f32>,
++    current: Option<usize>,
++}
++
++impl LangChoice {
++    /// `scores`: one for each allowed language, in a fixed order. Returns the place of the language to go on in, or
++    /// None if no language wrote a word (then nothing changes).
++    pub(crate) fn pick(&mut self, scores: &[Option<f32>]) -> Option<usize> {
++        let best = scores.iter().flatten().copied().reduce(f32::max)?;
++        self.evidence.resize(scores.len(), 0.0);
++        for (e, s) in self.evidence.iter_mut().zip(scores) {
++            *e = *e * KEEP + s.map_or(WORST, |s| (s - best).max(WORST));
++        }
++        let e = &self.evidence;
++        let top = (1..e.len()).fold(0, |top, i| if e[i] > e[top] { i } else { top });
++        let current = match self.current {
++            Some(c) if e[top] - e[c] <= MARGIN => c,
++            _ => top,
++        };
++        self.current = Some(current);
++        Some(current)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::LangChoice;
++
++    #[test]
++    fn the_first_words_take_the_best_language() {
++        assert_eq!(LangChoice::default().pick(&[None, Some(-0.5), Some(-0.6)]), Some(1));
++    }
++
++    #[test]
++    fn a_pass_without_words_chooses_nothing() {
++        let mut c = LangChoice::default();
++        assert_eq!(c.pick(&[None, None]), None);
++        assert_eq!(c.pick(&[Some(-0.4), Some(-0.2)]), Some(1));
++        assert_eq!(c.pick(&[None, None]), None);
++        assert_eq!(c.pick(&[Some(-0.2), Some(-0.2)]), Some(1));
++    }
++
++    #[test]
++    fn a_slightly_better_pass_does_not_switch() {
++        let mut c = LangChoice::default();
++        c.pick(&[Some(-0.03), Some(-1.2)]);
++        // scores measured on Russian speech: the Ukrainian pass leads now and then
++        for pass in [[-0.66, -0.51], [-0.05, -0.29], [-0.79, -0.17], [-0.03, -0.32], [-0.59, -0.47]] {
++            assert_eq!(c.pick(&[Some(pass[0]), Some(pass[1])]), Some(0));
++        }
++    }
++
++    #[test]
++    fn a_language_that_keeps_leading_takes_over() {
++        let mut c = LangChoice::default();
++        c.pick(&[Some(-0.1), Some(-0.9)]);
++        let picks: Vec<_> = (0..3).map(|_| c.pick(&[Some(-1.0), Some(-0.1)]).unwrap()).collect();
++        assert_eq!(picks, [0, 1, 1]);
++    }
++
++    #[test]
++    fn a_language_that_stops_writing_loses_in_two_passes() {
++        let mut c = LangChoice::default();
++        c.pick(&[Some(-0.4), None]);
++        assert_eq!(c.pick(&[None, Some(-0.4)]), Some(0));
++        assert_eq!(c.pick(&[None, Some(-0.4)]), Some(1));
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index c138ff1..a2a422b 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -33,6 +33,7 @@
+ #[macro_use] // vec! in every module, also without std
+ extern crate alloc;
+ 
++mod choice;
+ mod compat;
+ mod fbank;
+ mod kernels;
+@@ -194,6 +195,21 @@ impl Models {
+         (t, l)
+     }
+ 
++    /// The full-context pass of a live session: in every allowed language, going on in the one `choice` settles on.
++    fn full_live(&self, x: &[f32], langs: &[usize], choice: &mut choice::LangChoice, beam: usize) -> (Vec<crate::model::Token>, Option<usize>) {
++        if let [l] = langs {
++            return (self.asr.full(x, *l, beam, true), Some(*l));
++        }
++        let mut passes: Vec<_> = langs.iter().map(|&l| self.asr.full(x, l, beam, true)).collect();
++        // a pass that wrote only marks says nothing about the language, however sure of them it is
++        let word = |k: &crate::model::Token| self.asr.pieces.get(k.id as usize).is_some_and(|p| p.chars().any(char::is_alphanumeric));
++        let scores: Vec<_> = passes.iter().map(|t| t.iter().any(word).then(|| t.iter().map(|k| k.logp).sum::<f32>() / t.len() as f32)).collect();
++        match choice.pick(&scores) {
++            Some(i) => (passes.swap_remove(i), Some(langs[i])),
++            None => (Vec::new(), None),
++        }
++    }
++
+     /// P(the speaker has finished) at the end of `turn` (the audio since the last sentence end, with the pause); None
+     /// without the head or for a turn too short to decode.
+     fn eou(&self, turn: &[f32], lang: usize) -> Option<f32> {
+diff --git a/src/session.rs b/src/session.rs
+index 6763d12..aea2956 100644
+--- a/src/session.rs
++++ b/src/session.rs
+@@ -6,7 +6,8 @@
+ //! end-of-turn head says the speaker has finished (read at 0.24 s of silence, from a second pass over the turn; a "no"
+ //! again at 0.48 s), after 3 s of silence anyway, or when the re-decode writes . ? ! and the next sentence has already
+ //! started; `finish` freezes everything (the last sentence's end: see `close_last`). Language: one fixed, or with
+-//! several allowed each re-decode runs in each of them and keeps the one the model is surest of (the stream follows).
++//! several allowed each re-decode runs in each of them and goes on in the one the passes so far favour (see `choice`;
++//! the stream follows).
+ 
+ use alloc::format;
+ use alloc::string::String;
+@@ -48,6 +49,7 @@ pub struct Session<'m> {
+     t_start: std::time::Instant,
+     langs: Vec<usize>, // places among the model's languages
+     lang: usize,
++    choice: crate::choice::LangChoice,
+     stream: crate::model::Stream<'m>,
+     h0: i64,
+     stoks: Vec<Token>,
+@@ -94,6 +96,7 @@ impl<'m> Session<'m> {
+             opt,
+             langs,
+             lang,
++            choice: Default::default(),
+             stream: m.asr.stream(lang),
+             h0: 0,
+             stoks: Vec::new(),
+@@ -315,7 +318,7 @@ impl<'m> Session<'m> {
+         }
+         let t0 = self.now();
+         // the search on this thread: other threads sleep through its small steps (fewer cycles, a few ms later)
+-        let (tk, picked) = self.m.full(&x, &self.langs, self.opt.beam, true);
++        let (tk, picked) = self.m.full_live(&x, &self.langs, &mut self.choice, self.opt.beam);
+         if let Some(l) = picked.filter(|&l| l != self.lang) {
+             // the model picked another language: the stream follows
+             self.lang = l;

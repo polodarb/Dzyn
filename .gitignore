@@ -1,0 +1,13 @@
+.DS_Store
+.build/
+.swiftpm/
+dist/
+
+# fetched and built by scripts/setup_tinyasr.sh
+vendor/
+Resources/models/
+Sources/CTinyASR/tinyasr.h
+
+# local working notes
+.superpowers/
+docs/superpowers/
