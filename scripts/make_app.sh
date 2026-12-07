@@ -14,8 +14,11 @@ cp Resources/Info.plist "$APP/Contents/"
 swift scripts/make_icon.swift "$APP/Contents/Resources/Dzyn.icns"
 cp Resources/models/en-ru-uk.tzf Resources/models/silero_vad.onnx "$APP/Contents/Resources/models/"
 cp LICENSE NOTICE.md "$APP/Contents/Resources/"
-IDENTITY="$(security find-identity -v -p codesigning | sed -n 's/.*"\(Apple Development[^"]*\)".*/\1/p' | head -1)"
-if [ -n "$IDENTITY" ]; then
+# DZYN_SIGN_IDENTITY=- signs ad hoc, as a release must: a development certificate carries its owner's email
+IDENTITY="${DZYN_SIGN_IDENTITY:-$(security find-identity -v -p codesigning | sed -n 's/.*"\(Apple Development[^"]*\)".*/\1/p' | head -1)}"
+if [ "$IDENTITY" = "-" ]; then
+  codesign --force --sign - "$APP"
+elif [ -n "$IDENTITY" ]; then
   codesign --force --sign "$IDENTITY" "$APP"
 else
   echo "No Apple Development identity: signing ad hoc, macOS will ask for permissions again after every rebuild." >&2
